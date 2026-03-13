@@ -1,64 +1,111 @@
-import { Elysia,t} from "elysia";
-import puppeteer from "puppeteer";
+import { Elysia } from 'elysia';
+import { config, validateConfig } from './config';
+import { logger } from './logger';
+import { browserManager } from './browser/manager';
+import { pagePool } from './browser/page-pool';
+import { setupPDFRoutes } from './routes/pdf-route';
 
-const app = new Elysia().onError(({ code, error }) => {
+async function main() {
+  logger.info('Starting PDF generation service');
 
-  if (code === "VALIDATION") {
-    return {message: JSON.stringify(error), code: "vaildation", data: ""}
+  const configErrors = validateConfig();
+  if (configErrors.length > 0) {
+    logger.error('Configuration validation failed', new Error(configErrors.join('; ')));
+    process.exit(1);
   }
-
-}).post("/generatepdf", async ({body}) => {
-
-  const browser = await puppeteer.launch({
-    args: [
-      "--ignore-certificate-errors",
-      "--disable-web-security", // 仅用于调试，不建议在生产环境中使用
-      "--allow-insecure-localhost",
-      "--no-sandbox", 
-      "--disable-setuid-sandbox",
-    ],
-  });
-  const page = await browser.newPage();
 
   try {
-    await page.goto(body.url, {
-      waitUntil: "networkidle2",
-    });
-
-    const pdfUint8Array = await page.pdf({
-      format: "A4",
-      scale: 0.5,
-      printBackground: true,
-      margin: { top: 50, left: 40, right: 40,},
-    });
-
-    const screenshotbase64 = page.screenshot({
-      encoding: "base64"
-    });
-
-    return {
-      message: "ok", 
-      code : "success", 
-      data: screenshotbase64,
-      // data: Buffer.from(pdfUint8Array).toString("base64"),
-    }
+    await browserManager.initialize();
+    await pagePool.initialize();
+    logger.info('Browser and page pool initialized successfully');
   } catch (error) {
-    return { 
-      message: JSON.stringify(error), code: "failure", data: "",
-    }
-  } finally {
-    if (browser) {
-      await browser.close();
-    }
+    logger.error('Failed to initialize browser', error);
+    process.exit(1);
   }
-}, {
-  body: t.Object({
-    url:t.String({
-      error: "需要一个URL地址"
-    }),
-  })
-}).listen(3000);
 
-console.log(
-  `🦊 Elysia is running at ${app.server?.hostname}:${app.server?.port}`
-);
+  const app = new Elysia();
+
+  app.onError(({ code, error, set }) => {
+    logger.error('Unhandled error', error, { code });
+    set.status = 500;
+    return {
+      message: 'Internal server error',
+      code: 'internal_error',
+      data: '',
+      errorCode: 'INTERNAL_ERROR',
+    };
+  });
+
+  setupPDFRoutes(app);
+
+  app.get('/health', () => {
+    const stats = pagePool.getStats();
+    const healthy = browserManager.isHealthy();
+    
+    return {
+      status: healthy ? 'healthy' : 'unhealthy',
+      browser: healthy ? 'connected' : 'disconnected',
+      pool: stats,
+    };
+  });
+
+  const server = app.listen({
+    port: config.server.port,
+    hostname: config.server.host,
+  });
+
+  logger.info(`PDF generation service is running at ${config.server.host}:${config.server.port}`);
+
+  setupGracefulShutdown();
+
+  return server;
+}
+
+function setupGracefulShutdown(): void {
+  let isShuttingDown = false;
+
+  const shutdown = async (signal: string) => {
+    if (isShuttingDown) {
+      logger.info('Shutdown already in progress...');
+      return;
+    }
+    
+    isShuttingDown = true;
+    logger.info(`Received ${signal}, starting graceful shutdown...`);
+
+    const shutdownTimeout = setTimeout(() => {
+      logger.error('Graceful shutdown timed out, forcing exit');
+      process.exit(1);
+    }, 30000);
+
+    try {
+      await pagePool.shutdown();
+      await browserManager.shutdown();
+      
+      clearTimeout(shutdownTimeout);
+      logger.info('Graceful shutdown completed');
+      process.exit(0);
+    } catch (error) {
+      logger.error('Error during shutdown', error);
+      clearTimeout(shutdownTimeout);
+      process.exit(1);
+    }
+  };
+
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+  process.on('uncaughtException', (error) => {
+    logger.error('Uncaught exception', error);
+    shutdown('uncaughtException');
+  });
+
+  process.on('unhandledRejection', (reason) => {
+    logger.error('Unhandled rejection', reason instanceof Error ? reason : new Error(String(reason)));
+  });
+}
+
+main().catch((error) => {
+  logger.error('Failed to start service', error);
+  process.exit(1);
+});
